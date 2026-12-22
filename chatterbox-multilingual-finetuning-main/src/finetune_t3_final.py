@@ -1,0 +1,543 @@
+import faulthandler
+
+faulthandler.enable()
+import os
+import sys
+import importlib.util
+
+
+# 提前导入所有可能引发多线程冲突的包
+try:
+    import librosa
+    import librosa.core
+    import soundfile
+    import pyarrow
+    import accelerate
+except ImportError:
+    pass
+
+_original_find_spec = importlib.util.find_spec
+
+# --- Perth Watermarker Patch (EdUHK Fix) ---
+from types import ModuleType
+
+
+class DictToObj:
+    def __init__(self, **entries):
+        self.__dict__.update(entries)
+
+
+m = ModuleType("perth")
+
+
+class DummyWatermarker:
+    def __init__(self, *args, **kwargs): pass
+
+    def apply_watermark(self, audio, *args, **kwargs): return audio
+
+
+m.PerthImplicitWatermarker = DummyWatermarker
+sys.modules["perth"] = m
+# -------------------------------------------
+
+import argparse
+import logging
+from pathlib import Path
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Union, Any
+
+import torch
+import torch.nn.functional as F
+from torch.utils.data import Dataset
+import librosa
+import numpy as np
+from torch.utils.tensorboard import SummaryWriter
+
+from transformers import (
+    HfArgumentParser,
+    EarlyStoppingCallback,
+    set_seed,
+    TrainerCallback,
+    Trainer,
+    PretrainedConfig,
+)
+from transformers import TrainingArguments as HfTrainingArguments
+from datasets import load_from_disk, DatasetDict, VerificationMode, Audio
+import datasets
+
+from chatterbox.mtl_tts import ChatterboxMultilingualTTS
+from chatterbox.tts import ChatterboxTTS, Conditionals, punc_norm, REPO_ID
+from chatterbox.models.t3.t3 import T3, T3Cond
+from chatterbox.models.t3.modules.t3_config import T3Config
+from chatterbox.models.s3tokenizer import S3_SR, SPEECH_VOCAB_SIZE
+from chatterbox.models.s3gen import S3GEN_SR
+
+logger = logging.getLogger(__name__)
+
+
+# --- Custom Training Arguments ---
+@dataclass
+class CustomTrainingArguments(HfTrainingArguments):
+    early_stopping_patience: Optional[int] = field(
+        default=None,
+        metadata={"help": "Enable early stopping with specified patience. Default: None (disabled)."},
+    )
+
+
+# --- Argument Classes ---
+@dataclass
+class ModelArguments:
+    model_name_or_path: Optional[str] = field(default=None)
+    local_model_dir: Optional[str] = field(
+        default="./model_cache",
+        metadata={"help": "Path to local directory containing ve.safetensors, t3_cfg.safetensors, etc."},
+    )
+    cache_dir: Optional[str] = field(default=None)
+    freeze_voice_encoder: bool = field(default=True)
+    freeze_s3gen: bool = field(default=True)
+
+
+@dataclass
+class DataArguments:
+    language: Optional[str] = field(default="en", metadata={"help": "State target language code: 'en' , 'tr' ..."})
+    dataset_dir: Optional[str] = field(
+        default="./globe_hk_only",
+        metadata={"help": "Path to the directory containing audio files and text files."},
+    )
+    metadata_file: Optional[str] = field(default=None)
+    dataset_name: Optional[str] = field(default=None)
+    dataset_config_name: Optional[str] = field(default=None)
+    train_split_name: str = field(default="train")
+    eval_split_name: Optional[str] = field(default="validation")
+    text_column_name: str = field(
+        default="transcript",
+        metadata={"help": "The name of the text column in the HF dataset."},
+    )
+    audio_column_name: str = field(default="audio")
+    max_text_len: int = field(default=256)
+    max_speech_len: int = field(default=800)
+    audio_prompt_duration_s: float = field(default=3.0)
+    eval_split_size: float = field(default=0.0005)
+    preprocessing_num_workers: Optional[int] = field(default=None)
+    ignore_verifications: bool = field(default=False)
+
+
+# --- Dataset Class ---
+class SpeechFineTuningDataset(Dataset):
+    def __init__(
+            self,
+            data_args: DataArguments,
+            chatterbox_model: ChatterboxMultilingualTTS,
+            t3_config: T3Config,
+            hf_dataset: Union[datasets.Dataset, List[Dict[str, str]]],
+            is_hf_format: bool,
+    ):
+        self.data_args = data_args
+        self.chatterbox_model = chatterbox_model
+        self.chatterbox_t3_config = t3_config
+        self.dataset_source = hf_dataset
+        self.is_hf_format = is_hf_format
+
+        self.text_tokenizer = chatterbox_model.tokenizer
+        self.speech_tokenizer = chatterbox_model.s3gen.tokenizer
+        self.voice_encoder = chatterbox_model.ve
+
+        self.s3_sr = S3_SR
+        self.enc_cond_audio_len_samples = int(data_args.audio_prompt_duration_s * self.s3_sr)
+
+    def __len__(self):
+        return len(self.dataset_source)
+
+    def _load_audio_text_from_item(self, idx):
+        if self.is_hf_format:
+            item = self.dataset_source[idx]
+            text = item[self.data_args.text_column_name]
+            audio_data = item[self.data_args.audio_column_name]
+
+            if isinstance(audio_data, str):
+                wav_array, original_sr = librosa.load(audio_data, sr=None, mono=True)
+            elif isinstance(audio_data, dict) and "array" in audio_data and "sampling_rate" in audio_data:
+                wav_array = audio_data["array"]
+                original_sr = audio_data["sampling_rate"]
+            else:
+                return None, None
+            if not isinstance(wav_array, np.ndarray):
+                return None, None
+
+            if original_sr != self.s3_sr:
+                wav_16k = librosa.resample(wav_array, orig_sr=original_sr, target_sr=self.s3_sr)
+            else:
+                wav_16k = wav_array.copy()
+
+            if wav_16k.ndim > 1:
+                wav_16k = librosa.to_mono(wav_16k)
+            if wav_16k.dtype != np.float32:
+                wav_16k = wav_16k.astype(np.float32)
+
+            return wav_16k, text
+        else:
+            item = self.dataset_source[idx]
+            audio_path = item["audio"]
+            text = item["text"]
+            try:
+                wav_16k, _ = librosa.load(audio_path, sr=self.s3_sr, mono=True)
+                return wav_16k, text
+            except Exception as e:
+                return None, None
+
+    def __getitem__(self, idx) -> Optional[Dict[str, Union[torch.Tensor, float]]]:
+        wav_16k, text = self._load_audio_text_from_item(idx)
+        if wav_16k is None or text is None or len(wav_16k) == 0:
+            return None
+
+        try:
+            speaker_emb_np = self.voice_encoder.embeds_from_wavs([wav_16k], sample_rate=self.s3_sr)
+            speaker_emb = torch.from_numpy(speaker_emb_np[0])
+        except Exception as e:
+            return None
+
+        normalized_text = punc_norm(text)
+        raw_text_tokens = self.text_tokenizer.text_to_tokens(normalized_text,
+                                                             language_id=self.data_args.language).squeeze(0)
+
+        text_tokens = F.pad(raw_text_tokens, (1, 0), value=self.chatterbox_t3_config.start_text_token)
+        text_tokens = F.pad(text_tokens, (0, 1), value=self.chatterbox_t3_config.stop_text_token)
+
+        if len(text_tokens) > self.data_args.max_text_len:
+            text_tokens = text_tokens[: self.data_args.max_text_len - 1]
+            text_tokens = torch.cat(
+                [text_tokens, torch.tensor([self.chatterbox_t3_config.stop_text_token], device=text_tokens.device)])
+
+        text_token_len = torch.tensor(len(text_tokens), dtype=torch.long)
+
+        try:
+            raw_speech_tokens_batch, speech_token_lengths_batch = self.speech_tokenizer.forward([wav_16k])
+            if raw_speech_tokens_batch is None or speech_token_lengths_batch is None:
+                return None
+            raw_speech_tokens = raw_speech_tokens_batch.squeeze(0)[: speech_token_lengths_batch.squeeze(0).item()]
+        except Exception as e:
+            return None
+
+        speech_tokens = F.pad(raw_speech_tokens, (1, 0), value=self.chatterbox_t3_config.start_speech_token)
+        speech_tokens = F.pad(speech_tokens, (0, 1), value=self.chatterbox_t3_config.stop_speech_token)
+
+        if len(speech_tokens) > self.data_args.max_speech_len:
+            speech_tokens = speech_tokens[: self.data_args.max_speech_len - 1]
+            speech_tokens = torch.cat([speech_tokens, torch.tensor([self.chatterbox_t3_config.stop_speech_token],
+                                                                   device=speech_tokens.device)])
+
+        speech_token_len = torch.tensor(len(speech_tokens), dtype=torch.long)
+
+        cond_audio_segment = wav_16k[: self.enc_cond_audio_len_samples]
+        if len(cond_audio_segment) == 0:
+            cond_prompt_speech_tokens = torch.zeros(self.chatterbox_t3_config.speech_cond_prompt_len, dtype=torch.long)
+        else:
+            try:
+                cond_prompt_tokens_batch, _ = self.speech_tokenizer.forward([cond_audio_segment],
+                                                                            max_len=self.chatterbox_t3_config.speech_cond_prompt_len)
+                if cond_prompt_tokens_batch is None:
+                    cond_prompt_speech_tokens = torch.zeros(self.chatterbox_t3_config.speech_cond_prompt_len,
+                                                            dtype=torch.long)
+                else:
+                    cond_prompt_speech_tokens = cond_prompt_tokens_batch.squeeze(0)
+            except Exception as e:
+                cond_prompt_speech_tokens = torch.zeros(self.chatterbox_t3_config.speech_cond_prompt_len,
+                                                        dtype=torch.long)
+
+        if cond_prompt_speech_tokens.size(0) != self.chatterbox_t3_config.speech_cond_prompt_len:
+            current_len = cond_prompt_speech_tokens.size(0)
+            target_len = self.chatterbox_t3_config.speech_cond_prompt_len
+            if current_len > target_len:
+                cond_prompt_speech_tokens = cond_prompt_speech_tokens[:target_len]
+            else:
+                cond_prompt_speech_tokens = F.pad(cond_prompt_speech_tokens, (0, target_len - current_len), value=0)
+
+        emotion_adv_scalar = 0.5
+        emotion_adv_scalar_tensor = torch.tensor(emotion_adv_scalar, dtype=torch.float)
+
+        # 【关键修复点】：将所有输出强行转到 CPU 上，防止与统计长度的张量发生冲突
+        return_dict = {
+            "text_tokens": text_tokens.long().cpu(),
+            "text_token_lens": text_token_len.long().cpu(),
+            "speech_tokens": speech_tokens.long().cpu(),
+            "speech_token_lens": speech_token_len.long().cpu(),
+            "t3_cond_speaker_emb": speaker_emb.float().cpu(),
+            "t3_cond_prompt_speech_tokens": cond_prompt_speech_tokens.long().cpu(),
+            "t3_cond_emotion_adv": emotion_adv_scalar_tensor.cpu(),
+        }
+        return return_dict
+
+
+# --- Data Collator ---
+@dataclass
+class SpeechDataCollator:
+    t3_config: T3Config
+    text_pad_token_id: int
+    speech_pad_token_id: int
+
+    def __call__(self, features: List[Optional[Dict[str, Any]]]) -> Dict[str, Any]:
+        valid_features = [f for f in features if f is not None]
+        if not valid_features:
+            return {}
+        features = valid_features
+
+        batch_size = len(features)
+        text_tokens_list = [f["text_tokens"] for f in features]
+        speech_tokens_list = [f["speech_tokens"] for f in features]
+        max_text_len = max(len(t) for t in text_tokens_list)
+        max_speech_len = max(len(t) for t in speech_tokens_list)
+
+        padded_text_tokens = torch.stack(
+            [F.pad(t, (0, max_text_len - len(t)), value=self.text_pad_token_id) for t in text_tokens_list])
+        padded_speech_tokens = torch.stack(
+            [F.pad(s, (0, max_speech_len - len(s)), value=self.speech_pad_token_id) for s in speech_tokens_list])
+
+        text_token_lens = torch.stack([f["text_token_lens"] for f in features])
+        speech_token_lens = torch.stack([f["speech_token_lens"] for f in features])
+
+        t3_cond_speaker_emb = torch.stack([f["t3_cond_speaker_emb"] for f in features])
+        t3_cond_prompt_speech_tokens = torch.stack([f["t3_cond_prompt_speech_tokens"] for f in features])
+        emotion_adv_scalars = torch.stack([f["t3_cond_emotion_adv"] for f in features])
+        t3_cond_emotion_adv = emotion_adv_scalars.view(batch_size, 1, 1)
+
+        IGNORE_ID = -100
+        prompt_len = self.t3_config.speech_cond_prompt_len
+
+        shifted_text = padded_text_tokens[:, 1:].contiguous()
+        T_text = shifted_text.size(1)
+        text_lens_minus_one = (text_token_lens - 1).clamp(min=0)
+        arange_text = torch.arange(T_text, device=shifted_text.device)
+        mask_pad_text = arange_text[None] >= text_lens_minus_one[:, None]
+        labels_text = shifted_text.clone()
+        labels_text[mask_pad_text] = IGNORE_ID
+
+        shifted_speech = padded_speech_tokens[:, 1:].contiguous()
+        T_speech = shifted_speech.size(1)
+        speech_lens_minus_one = (speech_token_lens - 1).clamp(min=0)
+        arange_speech = torch.arange(T_speech, device=shifted_speech.device)
+        mask_pad_speech = (arange_speech[None] >= speech_lens_minus_one[:, None])
+        mask_prompt = (arange_speech[None] < prompt_len).expand(batch_size, T_speech)
+        mask_speech_total = mask_pad_speech | mask_prompt
+
+        labels_speech = shifted_speech.clone()
+        labels_speech[mask_speech_total] = IGNORE_ID
+
+        return {
+            "text_tokens": padded_text_tokens,
+            "text_token_lens": text_token_lens,
+            "speech_tokens": padded_speech_tokens,
+            "speech_token_lens": speech_token_lens,
+            "t3_cond_speaker_emb": t3_cond_speaker_emb,
+            "t3_cond_prompt_speech_tokens": t3_cond_prompt_speech_tokens,
+            "t3_cond_emotion_adv": t3_cond_emotion_adv,
+            "labels_text": labels_text,
+            "labels_speech": labels_speech,
+        }
+
+
+# --- Model Wrapper ---
+# --- Model Wrapper ---
+class T3ForFineTuning(torch.nn.Module):
+    def __init__(self, t3_model: T3, chatterbox_t3_config: T3Config):
+        super().__init__()
+        self.t3 = t3_model
+        self.chatterbox_t3_config = chatterbox_t3_config
+
+        class HFCompatibleConfig(PretrainedConfig):
+            model_type = "chatterbox_t3_finetune"
+
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+
+        hf_config_instance = HFCompatibleConfig()
+        hf_config_instance.llama_config_name = chatterbox_t3_config.llama_config_name
+        hf_config_instance.text_tokens_dict_size = chatterbox_t3_config.text_tokens_dict_size
+        hf_config_instance.speech_tokens_dict_size = chatterbox_t3_config.speech_tokens_dict_size
+        hf_config_instance.max_text_tokens = chatterbox_t3_config.max_text_tokens
+        hf_config_instance.max_speech_tokens = chatterbox_t3_config.max_speech_tokens
+        hf_config_instance.speech_cond_prompt_len = chatterbox_t3_config.speech_cond_prompt_len
+        hf_config_instance.start_text_token = chatterbox_t3_config.start_text_token
+        hf_config_instance.stop_text_token = chatterbox_t3_config.stop_text_token
+        hf_config_instance.start_speech_token = chatterbox_t3_config.start_speech_token
+        hf_config_instance.stop_speech_token = chatterbox_t3_config.stop_speech_token
+        self.config = hf_config_instance
+
+    def forward(
+            self, text_tokens, text_token_lens, speech_tokens, speech_token_lens,
+            t3_cond_speaker_emb, t3_cond_prompt_speech_tokens, t3_cond_emotion_adv,
+            labels_text=None, labels_speech=None,
+    ):
+        current_t3_cond = T3Cond(
+            speaker_emb=t3_cond_speaker_emb,
+            cond_prompt_speech_tokens=t3_cond_prompt_speech_tokens,
+            cond_prompt_speech_emb=None,
+            emotion_adv=t3_cond_emotion_adv,
+        ).to(device=self.t3.device)
+
+        out = self.t3(
+            t3_cond=current_t3_cond,
+            text_tokens=text_tokens, text_token_lens=text_token_lens,
+            speech_tokens=speech_tokens, speech_token_lens=speech_token_lens,
+        )
+
+        text_logits = out.text_logits
+        speech_logits = out.speech_logits
+
+        # --- 修复后的完美对齐 Loss 计算 ---
+        # logits 长度为 L，labels 长度为 L-1。用前 L-1 个 logits 预测目标。
+        valid_text_logits = text_logits[:, :-1, :].contiguous()
+        loss_text = F.cross_entropy(
+            valid_text_logits.view(-1, valid_text_logits.size(-1)),
+            labels_text.view(-1),
+            ignore_index=-100
+        )
+
+        valid_speech_logits = speech_logits[:, :-1, :].contiguous()
+        loss_speech = F.cross_entropy(
+            valid_speech_logits.view(-1, valid_speech_logits.size(-1)),
+            labels_speech.view(-1),
+            ignore_index=-100
+        )
+
+        total_loss = loss_text + loss_speech
+        return total_loss, valid_speech_logits
+
+
+trainer_instance: Optional[Trainer] = None
+
+
+def main():
+    torch.backends.cuda.enable_flash_sdp(False)
+    torch.backends.cuda.enable_mem_efficient_sdp(True)
+    torch.backends.cuda.enable_math_sdp(True)
+
+    global trainer_instance
+
+    parser = HfArgumentParser((ModelArguments, DataArguments, CustomTrainingArguments))
+    model_args, data_args, training_args = parser.parse_args_into_dataclasses()
+
+    logging.basicConfig(
+        format="%(asctime)s - %(levelname)s - %(name)s - %(message)s",
+        datefmt="%m/%d/%Y %H:%M:%S",
+        level=logging.INFO if training_args.local_rank in [-1, 0] else logging.WARN,
+    )
+    set_seed(training_args.seed)
+
+    logger.info("Loading ChatterboxTTS model...")
+
+    original_model_dir_for_copy: Optional[Path] = None
+    if model_args.local_model_dir:
+        logger.info(f"Loading model from local directory: {model_args.local_model_dir}")
+        os.environ["CHATTERBOX_CACHE_DIR"] = model_args.local_model_dir
+
+        DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+        chatterbox_model = ChatterboxMultilingualTTS.from_pretrained(device=DEVICE)
+
+        original_model_dir_for_copy = Path(model_args.local_model_dir)
+    else:
+        logger.error("Must provide local_model_dir!")
+        return
+
+    t3_model = chatterbox_model.t3
+    chatterbox_t3_config_instance = t3_model.hp
+
+    if model_args.freeze_voice_encoder:
+        for param in chatterbox_model.ve.parameters(): param.requires_grad = False
+    if model_args.freeze_s3gen:
+        for param in chatterbox_model.s3gen.parameters(): param.requires_grad = False
+    for param in t3_model.parameters(): param.requires_grad = True
+
+    logger.info("Loading and processing dataset...")
+
+    if data_args.dataset_dir and Path(data_args.dataset_dir).joinpath("dataset_info.json").exists():
+        logger.info(f"Loading pre-filtered HF dataset from disk: {data_args.dataset_dir}")
+        raw_datasets_loaded = load_from_disk(data_args.dataset_dir, keep_in_memory=True)
+        train_hf_dataset = raw_datasets_loaded
+
+        print("\n" + "=" * 60)
+        print("数据抽样预览] GLOBE_HK_ONLY 📊")
+        print(f"总数据量: {len(train_hf_dataset)} 条")
+        for i in range(min(3, len(train_hf_dataset))):
+            sample = train_hf_dataset[i]
+            print(f"\n[{i + 1}]")
+            print(f" ✏️ 文本: {sample.get(data_args.text_column_name, '未知文本')}")
+
+            audio_info = sample.get(data_args.audio_column_name, {})
+            if isinstance(audio_info, dict) and 'array' in audio_info:
+                print(f" 音频阵列形状: {audio_info['array'].shape}, 采样率: {audio_info['sampling_rate']}")
+            else:
+                print(f" 音频路径/数据: {str(audio_info)[:60]}...")
+            print(f" 口音: {sample.get('accent', '未知')}")
+        print("=" * 60 + "\n")
+
+        is_hf_format_train = True
+    else:
+        logger.error("Dataset not found or format incorrect.")
+        return
+
+    eval_hf_dataset = None
+    if training_args.do_eval and data_args.eval_split_size > 0 and len(train_hf_dataset) > 1:
+        split_dataset = train_hf_dataset.train_test_split(test_size=data_args.eval_split_size, seed=training_args.seed)
+        train_hf_dataset, eval_hf_dataset = split_dataset["train"], split_dataset["test"]
+        is_hf_format_eval = True
+
+    train_dataset = SpeechFineTuningDataset(
+        data_args, chatterbox_model, chatterbox_t3_config_instance,
+        train_hf_dataset, is_hf_format_train,
+    )
+
+    eval_dataset = None
+    if eval_hf_dataset and training_args.do_eval:
+        eval_dataset = SpeechFineTuningDataset(
+            data_args, chatterbox_model, chatterbox_t3_config_instance,
+            eval_hf_dataset, is_hf_format_eval,
+        )
+
+    data_collator = SpeechDataCollator(
+        chatterbox_t3_config_instance,
+        chatterbox_t3_config_instance.stop_text_token,
+        chatterbox_t3_config_instance.stop_speech_token,
+    )
+
+    hf_trainable_model = T3ForFineTuning(t3_model, chatterbox_t3_config_instance)
+
+    callbacks = []
+    if training_args.early_stopping_patience is not None and training_args.early_stopping_patience > 0:
+        callbacks.append(EarlyStoppingCallback(early_stopping_patience=training_args.early_stopping_patience))
+
+    training_args.dataloader_pin_memory = False
+    training_args.dataloader_num_workers = 0
+
+    trainer_instance = Trainer(
+        model=hf_trainable_model,
+        args=training_args,
+        train_dataset=train_dataset,
+        eval_dataset=eval_dataset,
+        data_collator=data_collator,
+        callbacks=callbacks if callbacks else None,
+    )
+
+    if training_args.label_names is None:
+        trainer_instance.label_names = ["labels"]
+
+    if training_args.do_train:
+        logger.info("*** Training T3 model ***")
+        train_result = trainer_instance.train(resume_from_checkpoint=training_args.resume_from_checkpoint)
+
+        trainer_instance.save_model()
+        logger.info("Saving finetuned T3 model weights for ChatterboxTTS...")
+        t3_to_save = trainer_instance.model.t3 if hasattr(trainer_instance.model,
+                                                          "t3") else trainer_instance.model.module.t3
+        finetuned_t3_state_dict = t3_to_save.state_dict()
+
+        output_t3_safetensor_path = Path(training_args.output_dir) / "t3_mtl23ls_v2.safetensors"
+        from safetensors.torch import save_file
+
+        save_file(finetuned_t3_state_dict, output_t3_safetensor_path)
+        logger.info(f"Finetuned T3 model weights saved to {output_t3_safetensor_path}")
+
+    logger.info("Finetuning script finished.")
+
+
+if __name__ == "__main__":
+    main()
